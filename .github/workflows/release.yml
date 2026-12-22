@@ -1,0 +1,29 @@
+name: Publish VPM package
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+concurrency: vpm-release
+
+jobs:
+  publish:
+    if: github.event.created
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Publish the Unity package
+        run: |
+          version=$(jq -er .version package.json)
+          test "$GITHUB_REF_NAME" = "v$version"
+          archive="$(jq -r .name package.json)-$version.zip"
+          git archive -o "$archive" HEAD Runtime Editor Tests Runtime.meta Editor.meta Tests.meta \
+            package.json package.json.meta LICENSE LICENSE.meta '*.md' '*.md.meta'
+          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes "$archive"

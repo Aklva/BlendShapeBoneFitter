@@ -1,0 +1,11 @@
+{
+  "name": "io.github.aklva.blendshape-bone-fitter",
+  "version": "1.0.0",
+  "displayName": "BlendShape Bone Fitter",
+  "description": "Fit bone chains to static blend shapes during NDMF builds.",
+  "unity": "2022.3",
+  "author": { "name": "Aklva", "url": "https://github.com/Aklva" },
+  "license": "MIT",
+  "repo": "https://aklva.github.io/vpm/index.json",
+  "vpmDependencies": { "nadena.dev.ndmf": ">=1.15.1 <2.0.0" }
+}

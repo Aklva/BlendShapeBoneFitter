@@ -1,0 +1,15 @@
+{
+  "name": "Aklva.BlendShapeBoneFitter.Editor",
+  "references": [
+    "nadena.dev.ndmf.runtime",
+    "Aklva.BlendShapeBoneFitter",
+    "nadena.dev.ndmf"
+  ],
+  "includePlatforms": [
+    "Editor"
+  ],
+  "overrideReferences": true,
+  "precompiledReferences": [
+    "System.Collections.Immutable.dll"
+  ]
+}

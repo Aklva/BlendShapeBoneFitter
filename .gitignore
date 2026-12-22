@@ -1,0 +1,6 @@
+.vs/
+.idea/
+*.sln
+*.csproj
+*.zip
+.DS_Store

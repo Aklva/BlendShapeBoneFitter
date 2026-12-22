@@ -1,0 +1,6 @@
+{
+  "name": "Aklva.BlendShapeBoneFitter",
+  "references": [
+    "nadena.dev.ndmf.runtime"
+  ]
+}
