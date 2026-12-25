@@ -7,6 +7,7 @@ using UnityEngine;
 
 namespace Aklva.BlendShapeBoneFitter
 {
+    [RunsOnAllPlatforms]
     public sealed class FitterPlugin : Plugin<FitterPlugin>
     {
         public override string QualifiedName => "io.github.aklva.blendshape-bone-fitter";

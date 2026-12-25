@@ -15,16 +15,45 @@ namespace Aklva.BlendShapeBoneFitter
         public IEnumerable<TogglablePreviewNode> GetPreviewControlNodes() { yield return Toggle; }
         public bool IsEnabled(ComputeContext context) => context.Observe(Toggle.IsEnabled);
 
+        // Inspector validation and preview use the same dependencies, including references
+        // that currently make a fit invalid. Fixing those must also invalidate the cache.
+        internal static BlendShapeBoneFitter[] ObserveInputs(ComputeContext context, GameObject root)
+        {
+            var fitters = context.GetComponentsInChildren<BlendShapeBoneFitter>(root, true);
+            if (fitters.Length == 0) return fitters;
+
+            var paths = new HashSet<Transform>();
+            void ObservePath(Transform t)
+            {
+                if (t && paths.Add(t)) context.ObservePath(t);
+            }
+
+            foreach (var f in fitters)
+            {
+                context.Observe(f);
+                if (!f.enabled || !f.target) continue;
+                ObservePath(f.rootBone);
+                ObservePath(f.endBone);
+                ObservePath(f.target.transform);
+                ObservePath(f.target.rootBone);
+                context.Observe(f.target);
+                if (f.target.sharedMesh) context.Observe(f.target.sharedMesh);
+            }
+            foreach (var r in context.GetComponentsInChildren<SkinnedMeshRenderer>(root, true))
+            {
+                var bones = context.Observe(r, renderer => renderer.bones, Enumerable.SequenceEqual);
+                foreach (var bone in bones) ObservePath(bone);
+            }
+            return fitters;
+        }
+
         public ImmutableList<RenderGroup> GetTargetGroups(ComputeContext context)
         {
             var groups = ImmutableList.CreateBuilder<RenderGroup>();
             foreach (var root in context.GetAvatarRoots())
-            foreach (var f in context.GetComponentsInChildren<BlendShapeBoneFitter>(root, true))
+            foreach (var f in ObserveInputs(context, root))
             {
-                context.Observe(f);
                 if (!f.enabled || !f.target) continue;
-                context.Observe(f.target);
-                if (f.target.sharedMesh) context.Observe(f.target.sharedMesh);
                 if (Fit.Calculate(f, root.transform, out var fit) == null && fit != null)
                     groups.Add(RenderGroup.For(f.target).WithData(fit, ReferenceEquals));
             }
@@ -34,44 +63,44 @@ namespace Aklva.BlendShapeBoneFitter
         public Task<IRenderFilterNode> Instantiate(RenderGroup group,
             IEnumerable<(Renderer, Renderer)> proxyPairs, ComputeContext context)
         {
-            var source = (SkinnedMeshRenderer)proxyPairs.Single().Item1;
-            return Task.FromResult<IRenderFilterNode>(new Node(source, group.GetData<Fit>()));
+            var (original, proxy) = proxyPairs.Single();
+            return Task.FromResult<IRenderFilterNode>(new Node((SkinnedMeshRenderer)original,
+                (SkinnedMeshRenderer)proxy, group.GetData<Fit>()));
         }
 
         internal sealed class Node : IRenderFilterNode
         {
-            readonly Fit fit;
             readonly Mesh mesh;
-            readonly Matrix4x4[] poses;
-            readonly Transform[] bones;
+            readonly Bounds bounds;
+            readonly (Transform source, Transform parent, Transform shadow, Vector3 step)[] joints;
 
-            internal Node(SkinnedMeshRenderer source, Fit fit)
+            internal Node(SkinnedMeshRenderer source, SkinnedMeshRenderer proxy, Fit fit)
             {
-                this.fit = fit;
-                mesh = fit.Copy(source.sharedMesh);
-                poses = mesh.bindposes;
-                bones = source.bones;
+                var manager = PreviewContext.Instance.ShadowBoneManager;
+                joints = fit.Local.Select(pair =>
+                    (pair.Key, pair.Key.parent, manager.GetBone(pair.Key), pair.Value)).ToArray();
+                if (source.rootBone && fit.Local.Keys.Any(t => source.rootBone.IsChildOf(t)))
+                    manager.GetBone(source.rootBone);
+                mesh = fit.Copy(proxy.sharedMesh);
+                bounds = fit.Bounds;
             }
 
-            public RenderAspects WhatChanged => RenderAspects.Mesh;
+            public RenderAspects WhatChanged => RenderAspects.Mesh | RenderAspects.Shapes;
 
             public void OnFrame(Renderer original, Renderer proxy)
             {
-                // B' = Translate(worldShift) * B. Fold B^-1 B' into the preview
-                // bind pose so the editor's transforms and physics stay untouched.
-                for (int i = 0; i < bones.Length; i++)
-                {
-                    var b = bones[i];
-                    if (!b || !fit.Local.ContainsKey(b)) continue;
-                    var shift = Vector3.zero;
-                    for (var t = b; t && fit.Local.TryGetValue(t, out var step); t = t.parent)
-                        shift += t.parent.TransformVector(step);
-                    poses[i] = Matrix4x4.Translate(b.InverseTransformVector(shift)) * fit.Poses[i];
-                }
-                mesh.bindposes = poses;
+                // Old nodes may receive a frame while a hierarchy change is being processed.
+                foreach (var joint in joints)
+                    if (!joint.source || !joint.shadow || !joint.parent || joint.source.parent != joint.parent)
+                        return;
+
+                // NDMF synchronizes shadows at frame start. Set absolute positions so repeated
+                // camera passes cannot compound the correction. Downstream mesh copies stay valid.
+                foreach (var joint in joints)
+                    joint.shadow.localPosition = joint.source.localPosition + joint.step;
                 var renderer = (SkinnedMeshRenderer)proxy;
                 renderer.sharedMesh = mesh;
-                renderer.localBounds = fit.Bounds;
+                renderer.localBounds = bounds;
             }
 
             public void Dispose() => Object.DestroyImmediate(mesh);

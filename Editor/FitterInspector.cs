@@ -1,4 +1,5 @@
 using System.Linq;
+using nadena.dev.ndmf.preview;
 using UnityEditor;
 using UnityEngine;
 
@@ -7,6 +8,22 @@ namespace Aklva.BlendShapeBoneFitter
     [CustomEditor(typeof(BlendShapeBoneFitter))]
     internal sealed class FitterInspector : Editor
     {
+        ComputeContext validation;
+        string error;
+
+        void OnDisable()
+        {
+            validation?.Invalidate();
+            validation = null;
+        }
+
+        internal static string Validate(BlendShapeBoneFitter f, ComputeContext context)
+        {
+            var root = context.GetAvatarRoot(f.gameObject) ?? f.transform.root.gameObject;
+            FitPreview.ObserveInputs(context, root);
+            return f.enabled ? Fit.Calculate(f, root.transform, out _) : null;
+        }
+
         public override void OnInspectorGUI()
         {
             serializedObject.Update();
@@ -23,9 +40,13 @@ namespace Aklva.BlendShapeBoneFitter
             }
             EditorGUILayout.PropertyField(serializedObject.FindProperty("rootBone"));
             EditorGUILayout.PropertyField(serializedObject.FindProperty("endBone"));
-            serializedObject.ApplyModifiedProperties();
-            var f = (BlendShapeBoneFitter)target;
-            var error = Fit.Calculate(f, f.transform.root, out _, validateOnly: true);
+            if (serializedObject.ApplyModifiedProperties() || validation == null || validation.IsInvalidated)
+            {
+                validation?.Invalidate();
+                validation = new ComputeContext("BlendShape Bone Fitter Inspector");
+                validation.InvokeOnInvalidate(this, inspector => { if (inspector) inspector.Repaint(); });
+                error = Validate((BlendShapeBoneFitter)target, validation);
+            }
             if (error != null) EditorGUILayout.HelpBox(error, MessageType.Error);
         }
     }

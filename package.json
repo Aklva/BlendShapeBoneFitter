@@ -7,5 +7,6 @@
   "author": { "name": "Aklva", "url": "https://github.com/Aklva" },
   "license": "MIT",
   "repo": "https://aklva.github.io/vpm/index.json",
+  "dependencies": { "com.unity.mathematics": "1.2.6" },
   "vpmDependencies": { "nadena.dev.ndmf": ">=1.15.1 <2.0.0" }
 }

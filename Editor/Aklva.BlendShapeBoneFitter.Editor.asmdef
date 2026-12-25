@@ -3,7 +3,8 @@
   "references": [
     "nadena.dev.ndmf.runtime",
     "Aklva.BlendShapeBoneFitter",
-    "nadena.dev.ndmf"
+    "nadena.dev.ndmf",
+    "Unity.Mathematics"
   ],
   "includePlatforms": [
     "Editor"

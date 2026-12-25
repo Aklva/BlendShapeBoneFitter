@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using Unity.Mathematics;
 using UnityEngine;
 
 [assembly: System.Runtime.CompilerServices.InternalsVisibleTo("Aklva.BlendShapeBoneFitter.Tests")]
@@ -20,18 +21,25 @@ namespace Aklva.BlendShapeBoneFitter
             Local = local;
         }
 
-        internal static string Calculate(BlendShapeBoneFitter f, Transform avatar, out Fit fit, bool validateOnly = false)
+        internal static string Calculate(BlendShapeBoneFitter f, Transform avatar, out Fit fit)
         {
             fit = null;
             var r = f.target;
             if (!r || !r.sharedMesh || !r.transform.IsChildOf(avatar))
                 return "同じアバター内のメッシュ付き Renderer を指定してください。";
-            if (avatar.GetComponentsInChildren<BlendShapeBoneFitter>(true).Any(x => x != f && x.enabled && x.target == r))
-                return "同じ Renderer に複数の補正が指定されています。";
             var mesh = r.sharedMesh;
-            if (!mesh.isReadable) return "Mesh の Read/Write を有効にしてください。";
             int shape = mesh.GetBlendShapeIndex(f.blendShape ?? "");
             if (shape < 0) return "対象の BlendShape を選択してください。";
+            float weight = r.GetBlendShapeWeight(shape);
+            if (weight == 0) return null;
+            if (!mesh.isReadable) return "Mesh の Read/Write を有効にしてください。";
+            foreach (var other in avatar.GetComponentsInChildren<BlendShapeBoneFitter>(true))
+            {
+                if (other == f || !other.enabled || other.target != r) continue;
+                int otherShape = mesh.GetBlendShapeIndex(other.blendShape ?? "");
+                if (otherShape >= 0 && r.GetBlendShapeWeight(otherShape) != 0)
+                    return "同じ Renderer に複数の補正が指定されています。";
+            }
             if (!f.rootBone || !f.endBone || !f.rootBone.IsChildOf(avatar) ||
                 !f.endBone.IsChildOf(f.rootBone) || f.endBone == f.rootBone)
                 return "Root とその子孫の End を指定してください。";
@@ -43,7 +51,7 @@ namespace Aklva.BlendShapeBoneFitter
             for (var b = f.endBone; b != f.rootBone.parent; b = b.parent)
             {
                 int i = Array.IndexOf(bones, b);
-                if (i < 0 || Array.LastIndexOf(bones, b) != i || poses[i].determinant == 0)
+                if (i < 0 || Array.LastIndexOf(bones, b) != i || !ValidPose(poses[i]))
                     return "各関節には一意なバインド姿勢が必要です。";
                 chain.Add(i);
             }
@@ -53,35 +61,47 @@ namespace Aklva.BlendShapeBoneFitter
                 return "Renderer とアバターのルートを含まないチェーンを指定してください。";
             if (parent < 0 && f.rootBone.parent != r.transform)
                 return "Root の親を Renderer またはそのスキンボーンにしてください。";
+            if (parent >= 0 && (Array.LastIndexOf(bones, f.rootBone.parent) != parent || !ValidPose(poses[parent])))
+                return "Root の親には一意で逆変換できるバインド姿勢が必要です。";
             if (bones.Any(b => b && b.IsChildOf(f.rootBone) && !chain.Contains(Array.IndexOf(bones, b))))
                 return "範囲外のスキンボーンが Root 配下にあります。分岐を避け、末端まで指定してください。";
             foreach (var other in avatar.GetComponentsInChildren<SkinnedMeshRenderer>(true))
                 if (other != r && other.bones.Any(b => b && b.IsChildOf(f.rootBone)))
                     return "別の Renderer とボーンを共有しています。専用のチェーンを指定してください。";
 
-            float weight = r.GetBlendShapeWeight(shape);
-            if (weight == 0) return null;
             int last = mesh.GetBlendShapeFrameCount(shape) - 1;
             if (last < 0 || mesh.GetBlendShapeFrameWeight(shape, 0) <= 0 ||
                 !(weight > 0 && weight <= mesh.GetBlendShapeFrameWeight(shape, last)))
                 return "正のフレームと 0 ～ 最終フレームの値に対応しています。";
 
-            if (validateOnly) return null;
             var vertices = mesh.vertices;
             var delta = Displacements(mesh, shape, weight);
             var counts = mesh.GetBonesPerVertex();
             if (counts.Length != vertices.Length) return "スキニングウェイトがありません。";
             var weights = mesh.GetAllBoneWeights();
             var points = chain.Select(i => poses[i].inverse.MultiplyPoint3x4(Vector3.zero)).ToArray();
-            var originalBounds = r.localBounds;
-            var bounds = originalBounds;
+            // localBounds follows rootBone, which can be an unweighted child of the chain.
+            // Keep the original bind-space basis before correcting the poses below.
+            int anchor = -1;
+            var origin = r.rootBone;
+            for (var t = origin; t && anchor < 0; t = t.parent)
+                anchor = Array.IndexOf(bones, t);
+            var basis = Matrix4x4.identity;
+            if (origin)
+            {
+                if (anchor < 0) basis = origin.worldToLocalMatrix * r.transform.localToWorldMatrix;
+                else if (bones[anchor] == origin) basis = poses[anchor];
+                else basis = origin.worldToLocalMatrix * bones[anchor].localToWorldMatrix * poses[anchor];
+            }
+            if (!ValidPose(basis)) return "Bounds の基準ボーンを逆変換できません。";
+            var originOffset = Vector3.zero;
             var previous = Vector3.zero;
             var local = new Dictionary<Transform, Vector3>();
             for (int j = 0; j < chain.Count; j++)
             {
                 int index = chain[j];
                 float span = Vector3.Distance(points[j], points[j == 0 ? 1 : j - 1]);
-                if (!(span > 0)) return "隣接する関節の位置が重なっています。";
+                if (!float.IsFinite(span) || span <= 0) return "隣接する関節の位置が重なっています。";
                 // Normalize distances by the nearby segment length. Favor a thin
                 // cross section while retaining samples on both sides of the joint.
                 var axis = (points[Math.Min(j + 1, chain.Count - 1)] - points[Math.Max(0, j - 1)]).normalized;
@@ -105,21 +125,45 @@ namespace Aklva.BlendShapeBoneFitter
                 }
                 if (!samples.Estimate(out var offset))
                     return bones[index].name + " 付近に十分な頂点がありません。";
-                local.Add(bones[index], parent < 0 ? offset : poses[parent].MultiplyVector(offset - previous));
+                if (index == anchor) originOffset = offset;
+                var step = parent < 0 ? offset : poses[parent].MultiplyVector(offset - previous);
                 poses[index] *= Matrix4x4.Translate(-offset);
+                if (!float.IsFinite(step.sqrMagnitude) || !ValidPose(poses[index]))
+                    return bones[index].name + " の補正結果が不正です。";
+                local.Add(bones[index], step);
                 previous = offset;
                 parent = index;
             }
-            var root = Array.IndexOf(bones, r.rootBone);
-            var basis = root >= 0 ? poses[root] : Matrix4x4.identity;
-            foreach (var d in delta)
+            // Preserve authored animation bounds as well as the actual deformed surface.
+            var originalBounds = r.localBounds;
+            var bounds = originalBounds;
+            var shiftMin = basis.MultiplyVector(-originOffset);
+            var shiftMax = shiftMin;
+            for (int v = 0; v < delta.Length; v++)
             {
-                var shift = basis.MultiplyVector(d);
-                bounds.Encapsulate(originalBounds.min + shift);
-                bounds.Encapsulate(originalBounds.max + shift);
+                var relative = delta[v] - originOffset;
+                var shift = basis.MultiplyVector(relative);
+                var point = basis.MultiplyPoint3x4(vertices[v] + relative);
+                if (!float.IsFinite(shift.sqrMagnitude) || !float.IsFinite(point.sqrMagnitude))
+                    return "頂点または BlendShape の変位が不正です。";
+                shiftMin = Vector3.Min(shiftMin, shift);
+                shiftMax = Vector3.Max(shiftMax, shift);
+                bounds.Encapsulate(point);
             }
+            bounds.Encapsulate(originalBounds.min + shiftMin);
+            bounds.Encapsulate(originalBounds.max + shiftMax);
             fit = new Fit(poses, bounds, local);
             return null;
+        }
+
+        static bool ValidPose(Matrix4x4 pose)
+        {
+            float det = pose.determinant;
+            if (!float.IsFinite(det) || det == 0) return false;
+            var inverse = pose.inverse;
+            for (int i = 0; i < 16; i++)
+                if (!float.IsFinite(pose[i]) || !float.IsFinite(inverse[i])) return false;
+            return inverse.m33 != 0;
         }
 
         static Vector3[] Displacements(Mesh mesh, int shape, float weight)
@@ -152,41 +196,45 @@ namespace Aklva.BlendShapeBoneFitter
         }
 
         // Weighted affine fit d(x) = offset + A x, with x relative to the joint.
-        // Centering removes the intercept. A small ridge leaves flat samples usable.
+        // Weighted Welford updates avoid subtracting large, nearly equal raw moments
+        // when many samples lie on the same thin cross section.
         struct Regression
         {
-            float total;
+            double total;
             int count;
-            Vector3 position, displacement;
-            Matrix4x4 covariance, cross;
+            double3 position, displacement;
+            double3x3 covariance, cross;
+
+            static double3x3 Outer(double3 a, double3 b) => new(a * b.x, a * b.y, a * b.z);
 
             internal void Add(Vector3 x, Vector3 d, float w)
             {
+                if (!(w > 0)) return;
                 count++;
-                total += w;
-                position += w * x;
-                displacement += w * d;
-                for (int i = 0; i < 3; i++)
-                {
-                    covariance.SetColumn(i, covariance.GetColumn(i) + (Vector4)(x * (w * x[i])));
-                    cross.SetColumn(i, cross.GetColumn(i) + (Vector4)(d * (w * x[i])));
-                }
+                var dx = new double3(x.x, x.y, x.z) - position;
+                var dd = new double3(d.x, d.y, d.z) - displacement;
+                double next = total + w;
+                double fraction = w / next;
+                double scale = total * fraction;
+                covariance += Outer(dx, dx) * scale;
+                cross += Outer(dd, dx) * scale;
+                position += dx * fraction;
+                displacement += dd * fraction;
+                total = next;
             }
 
             internal bool Estimate(out Vector3 offset)
             {
                 offset = default;
-                if (count < 3 || total <= 0) return false;
-                position /= total;
-                displacement /= total;
-                for (int i = 0; i < 3; i++)
-                {
-                    covariance.SetColumn(i, covariance.GetColumn(i) / total - (Vector4)(position * position[i]));
-                    covariance[i, i] += 0.00001f;
-                    cross.SetColumn(i, cross.GetColumn(i) / total - (Vector4)(displacement * position[i]));
-                }
-                covariance.m33 = 1;
-                offset = displacement - cross.MultiplyVector(covariance.inverse.MultiplyVector(position));
+                if (count < 3 || !math.all(math.isfinite(displacement))) return false;
+
+                var matrix = covariance / total + double3x3.identity * 1e-5;
+                double scale = math.cmax(new double3(matrix.c0.x, matrix.c1.y, matrix.c2.z));
+                var estimate = displacement;
+                // Fall back to the local mean if the regularized system is still ill-conditioned.
+                if (math.determinant(matrix / scale) > 1e-14)
+                    estimate -= math.mul(cross / total, math.mul(math.inverse(matrix), position));
+                offset = (float3)estimate;
                 return float.IsFinite(offset.sqrMagnitude);
             }
         }
